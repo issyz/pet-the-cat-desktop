@@ -1,5 +1,6 @@
 import { alphaMap, compile, loadImage, shadowMask, texture } from "./gl";
 import { assetUrl } from "./cats";
+import { clamp, follow, Reaction, type Call } from "./reaction";
 
 const BASIC_VS = `#version 300 es
 in vec2 a_pos; in vec2 a_uv;
@@ -30,7 +31,9 @@ in vec2 a_uv;
 uniform vec2 u_res;
 uniform vec4 u_rect;
 uniform sampler2D u_nap;
-uniform float u_time;
+uniform float u_breath;
+uniform vec4 u_pose;    // nuzzle, head turn, raised back, startle
+uniform vec2 u_ears;    // independent twitches
 uniform float u_disp;
 uniform vec2 u_press;   // stroking hand position, in body UV
 uniform float u_dent;   // 0..1: how much the body yields under the hand
@@ -40,16 +43,26 @@ void main() {
   vec4 n = texture(u_nap, a_uv);
   vec2 d = n.rg * 2.0 - 1.0;
   vec2 p = a_uv;
-  float breathe = sin(u_time * 1.9) * 0.014 * max(0.0, 1.0 - abs(a_uv.x - 0.6) * 1.4);
-  // While being petted the whole body relaxes a touch flatter...
-  p.y = 0.5 + (p.y - 0.5) * (1.0 + breathe - 0.02 * u_dent);
-  // ...and yields with a soft local depression right under the hand, so the
-  // body itself gently reacts to the stroke (not just the fur).
+  // Keep the tail root anchored. Let the rib cage expand, the haunches
+  // rise into a stroke and the head lean toward the fingers.
+  float head = 1.0 - smoothstep(0.14, 0.38, a_uv.x);
+  float chest = exp(-18.0 * pow(abs(a_uv.x - 0.46), 2.0));
+  float rump = exp(-42.0 * pow(abs(a_uv.x - 0.74), 2.0));
+  float side = a_uv.y - 0.5;
+  p.y += side * (chest * u_breath * 0.033 + rump * u_pose.z * 0.065);
+  p.x -= head * (0.023 * u_pose.x + 0.031 * u_pose.w);
+  p.y += head * (0.105 * u_pose.y - 0.038 * u_pose.w);
+  float ear = (1.0 - smoothstep(0.015, 0.14, a_uv.x)) * smoothstep(0.09, 0.27, abs(side));
+  float flick = ear * (u_pose.w + (side < 0.0 ? u_ears.x : u_ears.y));
+  p.x += flick * 0.046;
+  p.y += sign(side) * flick * 0.038;
+
   vec2 toP = a_uv - u_press;
-  float dent = u_dent * exp(-dot(toP, toP) * 24.0);
-  p -= toP * dent * 0.16;
-  p.y += dent * 0.015;
-  vec2 pos = u_rect.xy + p * u_rect.zw + d * u_disp;
+  vec2 local = toP * u_rect.zw / u_rect.z;
+  float dent = u_dent * exp(-dot(local, local) * 60.0);
+  p -= toP * dent * 0.13;
+  p.y += dent * 0.012;
+  vec2 pos = u_rect.xy + p * u_rect.zw + d * u_disp * (1.0 - 0.65 * head);
   vec2 c = pos / u_res * 2.0 - 1.0;
   gl_Position = vec4(c.x, -c.y, 0.0, 1.0);
 }`;
@@ -74,12 +87,12 @@ void main() {
   vec3 baseC = unpremul(base, vec3(0.0));
   vec3 col = mix(baseC, unpremul(comb, baseC), clamp(comb.a * 1.2, 0.0, 1.0) * smoothstep(0.0, 0.15, len));
   float sheen = dot(d, vec2(0.8, 0.6));
-  col *= 1.0 + 0.30 * sheen - 0.18 * press;
+  col *= 1.0 + 0.12 * sheen - 0.10 * press;
   // Additive parting highlight. A purely multiplicative sheen is invisible on
   // black fur (black * k == black), so add a directional grey sheen + shadow
   // that reads on any coat wherever the fur has actually been stroked.
   float lift = smoothstep(0.04, 0.55, len);
-  col += vec3(max(0.0, 0.16 * lift * (0.45 + 0.55 * sheen)) - 0.07 * press * lift);
+  col += vec3(max(0.0, 0.085 * lift * (0.45 + 0.55 * sheen)) - 0.035 * press * lift);
   col = max(col, vec3(0.0));
   o = vec4(col * u_tint * base.a, base.a);
 }`;
@@ -107,11 +120,13 @@ interface AutoStroke {
   kind: "back" | "tail";
   t: number;
   duration: number;
+  start?: Vec;
 }
 
 export interface SceneOptions {
   onReady?: () => void;
   onError?: (err: unknown) => void;
+  onSound?: (level: number, call?: Call) => void;
 }
 
 export class Scene {
@@ -138,9 +153,12 @@ export class Scene {
   private mode: Mode = "idle";
   private handAlpha = 0;
   private handPress = 0;
+  private handPos = { x: 0, y: 0 };
+  private velocity = { x: 0, y: 0 };
+  private contact = { u: 0, v: 0 };
   private bodyDent = 0;
-  private energy = 0;
-  private tailPull = { w: 0, v: 0, s0: 0.6, tip: { x: 0, y: 0 } as Vec };
+  private reaction = new Reaction();
+  private tailPull = { w: 0, v: 0, s0: 0.6, tension: 0, grab: { x: 0, y: 0 }, tip: { x: 0, y: 0 } };
   private tailPoints: Vec[] = [];
   private auto?: AutoStroke;
   private sizeF = 1;
@@ -205,6 +223,7 @@ export class Scene {
     this.catId = id;
     const assets = await this.loadCat(id);
     if (this.catId !== id) return;
+    if (this.cat !== assets) this.reaction = new Reaction();
     this.cat = assets;
     this.nap.fill(0);
     this.opts.onReady?.();
@@ -223,16 +242,12 @@ export class Scene {
     this.dark = dark;
   }
 
-  get purrLevel() {
-    return Math.min(1, this.energy * 1.6);
-  }
-
   strokeBack() {
-    this.auto = { kind: "back", t: 0, duration: 1.6 };
+    if (!this.pointer.down) this.auto = { kind: "back", t: 0, duration: 1.8 };
   }
 
   strokeTail() {
-    this.auto = { kind: "tail", t: 0, duration: 1.8 };
+    if (!this.pointer.down) this.auto = { kind: "tail", t: 0, duration: 1.5 };
   }
 
   private loadCat(id: string) {
@@ -299,33 +314,47 @@ export class Scene {
       return { x: e.clientX - r.left, y: e.clientY - r.top };
     };
     c.addEventListener("pointerenter", (e) => {
+      if (!e.isPrimary || this.auto) return;
       Object.assign(this.pointer, pos(e), { inside: true });
     });
     c.addEventListener("pointerleave", () => {
       if (!this.pointer.down) this.pointer.inside = false;
     });
     c.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0) return;
       c.setPointerCapture(e.pointerId);
       this.auto = undefined;
       this.press(pos(e));
     });
-    c.addEventListener("pointermove", (e) => this.move(pos(e)));
+    c.addEventListener("pointermove", (e) => {
+      if (e.isPrimary && !this.auto) this.move(pos(e));
+    });
     const up = (e: PointerEvent) => {
+      if (!e.isPrimary || this.auto) return;
       this.release();
       if (e.pointerType !== "mouse") this.pointer.inside = false;
     };
     c.addEventListener("pointerup", up);
     c.addEventListener("pointercancel", up);
+    c.addEventListener("lostpointercapture", up);
+    window.addEventListener("blur", () => {
+      this.auto = undefined;
+      this.release();
+      this.pointer.inside = false;
+    });
   }
 
   private press(p: Vec) {
     Object.assign(this.pointer, p, { inside: true, down: true });
+    this.handPos = { ...p };
+    this.velocity = { x: 0, y: 0 };
     this.mode = "idle";
     if (!this.cat) return;
     const s = this.bodyAlphaAt(p) < 0.5 ? this.tailHit(p) : null;
     if (s !== null) {
       this.mode = "tail";
       this.tailPull.s0 = Math.max(0.35, s);
+      this.tailPull.grab = { ...p };
       this.updateTailTarget(p);
     } else if (this.bodyAlphaAt(p) > 0.4) {
       this.mode = "pet";
@@ -333,8 +362,6 @@ export class Scene {
   }
 
   private move(p: Vec) {
-    const dx = p.x - this.pointer.x;
-    const dy = p.y - this.pointer.y;
     Object.assign(this.pointer, p, { inside: true });
     if (!this.pointer.down || !this.cat) return;
     const L = this.layout();
@@ -343,12 +370,10 @@ export class Scene {
         this.mode = "pet";
       } else {
         this.updateTailTarget(p);
-        this.energy = Math.min(1.5, this.energy + Math.hypot(dx, dy) / L.bodyW);
         return;
       }
     }
     if (this.mode === "idle" && this.bodyAlphaAt(p) > 0.4) this.mode = "pet";
-    if (this.mode === "pet" && this.bodyAlphaAt(p) > 0.1) this.stroke(p, dx, dy, L);
   }
 
   private release() {
@@ -380,18 +405,16 @@ export class Scene {
     const dx = (p.x - L.base.x) / this.tailPull.s0;
     const dy = (p.y - L.base.y) / this.tailPull.s0;
     const len = Math.hypot(dx, dy) || 1;
-    const clamped = Math.min(Math.max(len, L.tailLen * 0.6), L.tailLen * 1.8);
+    const grab = this.tailPull.grab;
+    this.tailPull.tension = clamp(Math.hypot(p.x - grab.x, p.y - grab.y) / (L.tailLen * 0.32));
+    const clamped = Math.min(Math.max(len, L.tailLen * 0.6), L.tailLen * 1.24);
     this.tailPull.tip = { x: L.base.x + (dx / len) * clamped, y: L.base.y + (dy / len) * clamped };
   }
 
-  private stroke(p: Vec, dx: number, dy: number, L: ReturnType<Scene["layout"]>) {
-    const speed = Math.hypot(dx, dy);
-    if (speed < 0.01) return;
-    const cu = (p.x - L.left) / L.bodyW;
-    const cv = (p.y - L.bodyW * 0.05 - L.top) / L.bodyH;
-    const ru = 0.09;
-    const rv = (L.bodyW * 0.08) / L.bodyH;
-    const gain = 1 / (L.bodyW * 0.045);
+  private brush(cu: number, cv: number, dx: number, dy: number, aspect: number) {
+    const ru = 0.075;
+    const rv = 0.09 * aspect;
+    const gain = 1 / 0.085;
     const x0 = Math.max(0, Math.floor((cu - ru * 2) * NX));
     const x1 = Math.min(NX - 1, Math.ceil((cu + ru * 2) * NX));
     const y0 = Math.max(0, Math.floor((cv - rv * 2) * NY));
@@ -414,7 +437,6 @@ export class Scene {
         this.nap[i + 1] = ny;
         this.nap[i + 2] = Math.max(this.nap[i + 2], wgt);
       }
-    this.energy = Math.min(1.5, this.energy + speed / L.bodyW);
   }
 
   // ---- animation ----------------------------------------------------------
@@ -428,45 +450,84 @@ export class Scene {
     const ease = k * k * (3 - 2 * k);
     let p: Vec;
     if (a.kind === "back") {
-      p = { x: L.left + L.bodyW * (0.2 + 0.68 * ease), y: L.top + L.bodyH * (0.45 - 0.08 * Math.sin(ease * Math.PI)) + L.bodyW * 0.05 };
+      p = {
+        x: L.left + L.bodyW * (0.13 + 0.72 * ease),
+        y: L.top + L.bodyH * (0.53 - 0.11 * Math.sin(ease * Math.PI) + 0.025 * Math.sin(k * 11)),
+      };
     } else {
-      const start = this.tailPoints[Math.round(TAIL_SEGMENTS * 0.4)] ?? L.base;
-      const end = { x: L.base.x + L.tailLen * 1.45, y: L.base.y + L.tailLen * 0.35 };
+      a.start ??= this.tailPoints[Math.round(TAIL_SEGMENTS * 0.78)] ?? L.base;
+      const start = a.start;
+      const end = { x: L.base.x + L.tailLen * 0.92, y: L.base.y + L.tailLen * 0.22 };
       p = { x: start.x + (end.x - start.x) * ease, y: start.y + (end.y - start.y) * ease };
     }
     if (a.t <= dt) this.press(p);
     else this.move(p);
     if (k >= 1) {
       this.release();
+      this.pointer.inside = false;
       this.auto = undefined;
     }
   }
 
+  private updateHand(dt: number) {
+    const L = this.layout();
+    const pos = this.handPos;
+    const p = this.pointer;
+    // Keep the point of contact close to the cursor while the wrist lags behind.
+    const distance = Math.hypot(p.x - pos.x, p.y - pos.y);
+    const lag = this.handAlpha < 0.01 ? 0 : Math.min(0.03 * L.bodyW, distance * Math.exp(-dt / 0.022));
+    const k = distance ? 1 - lag / distance : 0;
+    const dx = (p.x - pos.x) * k / L.bodyW;
+    const dy = (p.y - pos.y) * k / L.bodyW;
+    pos.x += dx * L.bodyW;
+    pos.y += dy * L.bodyW;
+    const vel = this.velocity;
+    vel.x = follow(vel.x, dx / dt, dt, 0.065);
+    vel.y = follow(vel.y, dy / dt, dt, 0.065);
+    const speed = Math.hypot(vel.x, vel.y);
+    const pet = this.mode === "pet" && this.bodyAlphaAt(pos) > 0.25;
+    const pull = this.mode === "tail" ? this.tailPull.tension : 0;
+    const pressure = pet ? 0.72 + 0.28 * clamp(speed / 0.35) : this.mode === "tail" ? 0.85 : 0;
+    this.handPress = follow(this.handPress, pressure, dt, pressure ? 0.075 : 0.13);
+    this.bodyDent = follow(this.bodyDent, pet ? pressure : 0, dt, pet ? 0.08 : 0.19);
+    if (pet) {
+      const u = (pos.x - L.left) / L.bodyW;
+      const v = (pos.y - L.top) / L.bodyH;
+      this.contact = { u, v };
+      // Fill gaps in a fast stroke. Each sample deposits only its share of motion.
+      const aspect = L.bodyW / L.bodyH;
+      const length = Math.hypot(dx, dy);
+      const steps = length < 0.00001 ? 0 : Math.min(40, Math.ceil(length / 0.025));
+      for (let i = 0; i < steps; i++) {
+        this.brush(u - dx * i / steps, v - dy * aspect * i / steps, dx / steps, dy / steps, aspect);
+      }
+    }
+    const r = this.reaction;
+    const call = r.step(dt, pet ? { ...this.contact, vx: vel.x, vy: vel.y } : null, pull);
+    this.opts.onSound?.(r.comfort * (1 - r.alert), call);
+  }
+
   private step(dt: number) {
     this.runAuto(dt);
-    const decay = Math.exp(-dt / 4);
-    const pressDecay = Math.exp(-dt / 0.35);
+    if (this.cat) this.updateHand(dt);
+    const decay = Math.exp(-dt / 0.78);
+    const pressDecay = Math.exp(-dt / 0.18);
     for (let i = 0; i < this.nap.length; i += 3) {
       this.nap[i] *= decay;
       this.nap[i + 1] *= decay;
       this.nap[i + 2] *= pressDecay;
     }
     this.uploadNap();
-    this.energy *= Math.exp(-dt / 1.6);
 
     const target = this.pointer.inside ? 1 : 0;
-    this.handAlpha += (target - this.handAlpha) * Math.min(1, dt * 10);
-    const pressTarget = this.pointer.down ? 1 : 0;
-    this.handPress += (pressTarget - this.handPress) * Math.min(1, dt * 14);
-    const dentTarget = this.pointer.down && this.mode === "pet" ? 1 : 0;
-    this.bodyDent += (dentTarget - this.bodyDent) * Math.min(1, dt * 10);
+    this.handAlpha = follow(this.handAlpha, target, dt, 0.09);
 
     const tp = this.tailPull;
     if (this.mode === "tail") {
-      tp.w += (1 - tp.w) * Math.min(1, dt * 18);
+      tp.w = follow(tp.w, clamp(tp.tension * 1.6), dt, 0.055);
       tp.v = 0;
     } else {
-      const acc = -70 * tp.w - 7 * tp.v;
+      const acc = -76 * tp.w - 11 * tp.v;
       tp.v += acc * dt;
       tp.w += tp.v * dt;
       if (Math.abs(tp.w) < 0.001 && Math.abs(tp.v) < 0.01) tp.w = tp.v = 0;
@@ -493,9 +554,13 @@ export class Scene {
     const seg = L.tailLen / n;
     let x = L.base.x;
     let y = L.base.y;
+    const r = this.reaction;
     for (let i = 1; i <= n; i++) {
       const s = i / n;
-      const a = 0.12 + 2.7 * Math.pow(s, 1.7) + Math.sin(this.time * 0.9 + s * 2.2) * 0.1 * s;
+      const wave = Math.sin(this.time * 1.7 - s * 3.2) * r.comfort * 0.38;
+      const swish = Math.sin(this.time * 10 - s * 3) * r.alert * 0.92;
+      const a = 0.12 + 2.7 * Math.pow(s, 1.7) + Math.sin(this.time * 0.9 + s * 2.2) * 0.1 * s
+        + (wave + swish) * s * s + r.arch * s * 0.26;
       x += Math.cos(a) * seg;
       y += Math.sin(a) * seg;
       rest.push({ x, y });
@@ -517,7 +582,7 @@ export class Scene {
   // ---- drawing ------------------------------------------------------------
 
   private frame(t: number) {
-    const dt = Math.min(0.05, this.last ? (t - this.last) / 1000 : 0.016);
+    const dt = Math.max(0.001, Math.min(0.05, this.last ? (t - this.last) / 1000 : 0.016));
     this.last = t;
     this.time += dt;
     try {
@@ -631,10 +696,13 @@ export class Scene {
     gl.useProgram(p);
     gl.uniform2f(gl.getUniformLocation(p, "u_res"), this.w, this.h);
     gl.uniform4f(gl.getUniformLocation(p, "u_rect"), L.left, L.top, L.bodyW, L.bodyH);
-    gl.uniform1f(gl.getUniformLocation(p, "u_time"), this.time);
-    gl.uniform1f(gl.getUniformLocation(p, "u_disp"), L.bodyW * 0.018);
-    gl.uniform2f(gl.getUniformLocation(p, "u_comb"), 0.014, (0.014 * L.bodyW) / L.bodyH);
-    gl.uniform2f(gl.getUniformLocation(p, "u_press"), (this.pointer.x - L.left) / L.bodyW, (this.pointer.y - L.top) / L.bodyH);
+    const r = this.reaction;
+    gl.uniform1f(gl.getUniformLocation(p, "u_breath"), Math.sin(r.breath));
+    gl.uniform4f(gl.getUniformLocation(p, "u_pose"), r.nuzzle, r.turn, r.arch, r.alert);
+    gl.uniform2f(gl.getUniformLocation(p, "u_ears"), r.earSide < 0 ? r.ear : 0, r.earSide > 0 ? r.ear : 0);
+    gl.uniform1f(gl.getUniformLocation(p, "u_disp"), L.bodyW * 0.008);
+    gl.uniform2f(gl.getUniformLocation(p, "u_comb"), 0.004, (0.004 * L.bodyW) / L.bodyH);
+    gl.uniform2f(gl.getUniformLocation(p, "u_press"), this.contact.u, this.contact.v);
     gl.uniform1f(gl.getUniformLocation(p, "u_dent"), this.bodyDent);
     const k = this.dark ? [0.4, 0.46, 0.62] : [1, 1, 1];
     gl.uniform3f(gl.getUniformLocation(p, "u_tint"), k[0], k[1], k[2]);
@@ -659,17 +727,22 @@ export class Scene {
     const gl = this.gl;
     const hand = this.hand!;
     const lift = 1 - this.handPress;
-    const scale = 1 + 0.06 * lift;
-    const hh = L.bodyW * 0.95 * scale;
+    const scale = 1 + 0.045 * lift;
+    const hh = L.bodyW * 0.8 * scale;
     const hw = hh * hand.aspect;
-    const anchor = { x: 0.5, y: 0.34 };
-    const p = this.pointer;
-    const angle = Math.atan2(p.x - this.w * 0.62, this.h * 1.7 - p.y) * 0.85;
+    const anchor = { x: 0.45, y: 0.23 };
+    const p = this.handPos;
+    const sweep = Math.tanh(this.velocity.x * 1.5) * this.handPress;
+    const curl = this.handPress * (0.09 + 0.035 * Math.tanh(this.velocity.y * 2));
+    const angle = Math.atan2(p.x - this.w * 0.62, this.h * 1.7 - p.y) * 0.85 + sweep * 0.16;
     const cos = Math.cos(angle);
     const sin = Math.sin(angle);
     const xf = (lx: number, ly: number, ox: number, oy: number) => {
-      const x = (lx - anchor.x) * hw;
-      const y = (ly - anchor.y) * hh;
+      const finger = clamp((0.28 - ly) / 0.28);
+      const wrist = clamp((ly - 0.35) / 0.3);
+      const x = ((lx - anchor.x) * (1 + finger * this.handPress * 0.035)
+        - sweep * (finger * finger * 0.065 + wrist * 0.07)) * hw;
+      const y = (ly - anchor.y + curl * finger * finger * 0.28) * hh;
       return [p.x + ox + x * cos - y * sin, p.y + oy + x * sin + y * cos];
     };
     const extend = 1 + (this.h * 2) / hh;
@@ -682,6 +755,12 @@ export class Scene {
       const bottom = 1 + padY;
       push(l, top, 0, 0);
       push(r, top, 1, 0);
+      // Share the same bends between the fingers and their contact shadow.
+      for (const y of [0.07, 0.14, 0.21, 0.28, 0.35, 0.5, 0.65]) {
+        const v = (y - top) / (bottom - top);
+        push(l, y, 0, v);
+        push(r, y, 1, v);
+      }
       if (sleeve) {
         // Continue the sleeve off-screen by mirror-tiling its lower section.
         const [s0, s1] = [0.86, 0.985];

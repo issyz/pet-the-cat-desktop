@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 import { CATS, assetUrl } from "./cats";
 import { Purr } from "./purr";
 import { Scene } from "./scene";
@@ -47,6 +49,7 @@ const scene = createScene();
 function createScene() {
   try {
     return new Scene($<HTMLCanvasElement>("#scene"), {
+      onSound: (level, call) => purr.update(level, call),
       onReady: () => {
         stage.dataset.ready = "true";
         retry.hidden = true;
@@ -140,7 +143,7 @@ for (const input of [sizeInput, widthInput])
   });
 
 async function tauriWindow() {
-  if (!("__TAURI_INTERNALS__" in window)) return null;
+  if (import.meta.env.MODE === "website" || !("__TAURI_INTERNALS__" in window)) return null;
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   return getCurrentWindow();
 }
@@ -180,11 +183,6 @@ retry.addEventListener("click", () => {
   void start();
 });
 
-function tick() {
-  purr.setIntensity(scene.purrLevel);
-  requestAnimationFrame(tick);
-}
-
 async function start() {
   try {
     await scene.init(settings.cat);
@@ -209,5 +207,4 @@ if (settings.sound) {
   window.addEventListener("keydown", resume);
 }
 stage.focus();
-tick();
 void start();

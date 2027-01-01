@@ -4,8 +4,19 @@ A desktop app for petting a cat, built with [Tauri 2](https://tauri.app) and Typ
 Available for macOS, Windows and Linux.
 
 Stroke the head and back, pull the tail outward to stretch it, pick one of 13 coats,
-adjust size and width, toggle purring, moonlight theme and fullscreen.
+adjust size and width, toggle cat sounds, moonlight theme and fullscreen.
 Keyboard: <kbd>Space</kbd> strokes the back, <kbd>T</kbd> pulls the tail.
+
+Gentle strokes invite a head rub, a raised back and a gradually louder purr.
+Fast rubbing or pulling the tail can elicit a swish and a protest instead.
+The speaker button enables both purring and occasional meows (off by default).
+
+## Website
+
+The [website](website/) directory contains the ready-to-host web version.
+Publish its contents at the root of any static site or in a subdirectory.
+For a local preview, run `python3 -m http.server 8000 --directory website`
+and open [localhost:8000](http://localhost:8000/). Rebuild with `npm run build:website`.
 
 ## Install
 
@@ -32,9 +43,9 @@ Windows 10/11 (the installer fetches it if missing).
 `.AppImage` (portable), `.deb` (Debian/Ubuntu) or `.rpm` (Fedora), x64.
 
 ```bash
-chmod +x "Pet the Cat_0.1.0_amd64.AppImage" && ./"Pet the Cat_0.1.0_amd64.AppImage"
+chmod +x "Pet the Cat_0.2.0_amd64.AppImage" && ./"Pet the Cat_0.2.0_amd64.AppImage"
 # or
-sudo dpkg -i "Pet the Cat_0.1.0_amd64.deb"
+sudo dpkg -i "Pet the Cat_0.2.0_amd64.deb"
 ```
 
 Needs a WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`), present on most current desktops.
@@ -59,3 +70,9 @@ their own runners; push a `v*` tag to produce a GitHub Release with every instal
 
 Image assets in `public/assets` are original, generated for this project;
 `scripts/prepare_assets.py` turns the raw green-screen renders into the WebP files.
+
+The bundled WAVs are filtered excerpts of two public-domain recordings from
+Wikimedia Commons: [Purring cat](https://commons.wikimedia.org/wiki/File:Purring_cat.oga)
+by Mysid (crossfaded for looping) and
+[Meow of a pleading cat](https://commons.wikimedia.org/wiki/File:Meow_of_a_pleading_cat.oga)
+by Heismark (three separate calls). Playback is offline.

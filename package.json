@@ -1,11 +1,12 @@
 {
   "name": "pet-the-cat-desktop",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:website": "tsc && vite build --mode website --base ./ --outDir website",
     "preview": "vite preview",
     "tauri": "tauri"
   },

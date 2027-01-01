@@ -19,4 +19,4 @@ export const CATS: CatInfo[] = [
   { id: "norwegian", name: "挪威森林猫" },
 ];
 
-export const assetUrl = (name: string) => `/assets/${name}.webp`;
+export const assetUrl = (name: string) => `${import.meta.env.BASE_URL}assets/${name}.webp`;
